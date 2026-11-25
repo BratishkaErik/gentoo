@@ -155,6 +155,92 @@ _zig_set_zbs_uris() {
 }
 _zig_set_zbs_uris
 
+# @ECLASS_VARIABLE: ZBS_PACKAGES
+# @DEFAULT_UNSET
+# @DESCRIPTION:
+# Bash associative array mapping short local aliases to SRC_URI entries
+# ("<url>" or "<url> -> <distfile>") for Zig dependencies.
+#
+# To fetch a package, include "${ZBS_PACKAGES[alias]}" in SRC_URI,
+# either unconditionally or inside a USE-conditional block.  Entries not
+# listed in SRC_URI are not downloaded.
+#
+# During src_unpack, zig_src_unpack unpacks only the packages enabled in
+# SRC_URI for the current build.
+#
+# Unlike ZBS_DEPENDENCIES, this variable may be set after inheriting
+# zig.eclass.
+#
+# Mutually exclusive with ZBS_DEPENDENCIES.
+#
+# Example:
+# @CODE
+# inherit zig
+#
+# declare -g -r -A ZBS_PACKAGES=(
+# 	[pixman]='
+# 		https://codeberg.org/ifreund/zig-pixman/archive/v0.3.0.tar.gz
+# 			-> pixman-0.3.0-<hash>.tar.gz
+# 	'
+# 	[xkbcommon]='
+# 		https://codeberg.org/ifreund/zig-xkbcommon/archive/v0.5.0.tar.gz
+# 			-> xkbcommon-0.5.0-<hash>.tar.gz
+# 	'
+# )
+#
+# SRC_URI="
+# 	https://example.org/${P}.tar.gz
+# 	${ZBS_PACKAGES[pixman]}
+# 	X? ( ${ZBS_PACKAGES[xkbcommon]} )
+# "
+# @CODE
+
+# @ECLASS_VARIABLE: ZBS_BUNDLED_PACKAGES
+# @DEFAULT_UNSET
+# @DESCRIPTION:
+# Optional Bash indexed array of bundled Zig package filenames.
+#
+# A bundled package is a Zig dependency archive that is not downloaded
+# directly via ZBS_PACKAGES, but is unpacked into ${WORKDIR} from
+# another archive in SRC_URI (for example, a vendor bundle or the
+# upstream source tarball).
+#
+# During src_unpack, zig_src_unpack unpacks each listed archive found in
+# ${WORKDIR}.  Listed archives that are not present in ${WORKDIR} are
+# skipped.
+#
+# Unlike ZBS_DEPENDENCIES, this variable may be set after inheriting
+# zig.eclass.
+#
+# Mutually exclusive with ZBS_DEPENDENCIES.
+#
+# Example:
+# @CODE
+# declare -g -r -a ZBS_BUNDLED_PACKAGES=(
+# 	aro-0.0.0-<hash>.tar.gz
+# 	zigimg-0.1.0-<hash>.tar.gz
+# )
+# @CODE
+
+# @FUNCTION: _zig_extract_pkg_filename
+# @INTERNAL
+# @USAGE: <src_uri_entry>
+# @DESCRIPTION:
+# Extracts the distfile name from a ZBS_PACKAGES entry ("<url>" or
+# "<url> -> <distfile>"), ignoring extra whitespace.
+_zig_extract_pkg_filename() {
+	local url arrow distfile extra
+	IFS=$' \t\n' read -r -d '' url arrow distfile extra <<< "${1}" || true
+
+	if [[ -n ${url} && -z ${arrow} ]]; then
+		printf '%s\n' "${url##*/}"
+	elif [[ ${arrow} == "->" && -n ${distfile} && -z ${extra} ]]; then
+		printf '%s\n' "${distfile}"
+	else
+		die "${ECLASS}: invalid ZBS_PACKAGES entry: ${1}"
+	fi
+}
+
 # @ECLASS_VARIABLE: my_zbs_args
 # @DEFAULT_UNSET
 # @DESCRIPTION:
@@ -465,81 +551,155 @@ zig_live_fetch() {
 	popd > /dev/null || die
 }
 
-# @FUNCTION: zig_src_unpack
+# @FUNCTION: _zig_fetch_deps
+# @INTERNAL
+# @USAGE: <archive-path>...
 # @DESCRIPTION:
-# Unpacks every archive in SRC_URI and ZBS_DEPENDENCIES,
-# in that order.  Adds build file path to ZBS_BASE_ARGS.
-zig_src_unpack() {
-	# Thanks to Alfred Wingate "parona" for inspiration here:
-	# https://gitlab.com/Parona/parona-overlay/-/blob/874dcfe03116574a33ed51f469cc993e98db1fa2/eclass/zig.eclass
-
-	ZBS_ARGS_BASE+=( --build-file "${S}/build.zig" )
-
-	if [[ "${#ZBS_DEPENDENCIES_SRC_URI}" -eq 0 ]]; then
-		default_src_unpack
+# Unpacks the given Zig dependency archives into the local package store
+# using "ezig fetch".
+_zig_fetch_deps() {
+	if [[ ${#} -eq 0 ]]; then
 		return
 	fi
 
-	local zig_deps=()
+	# Package storage locations (unpacked folders are used by --system):
+	# - Zig 0.17+:
+	#     unpacked:   "${ZIG_LOCAL_PKG_DIR}"
+	#     compressed: "${ZIG_GLOBAL_CACHE_DIR}/p/"
+	# - Zig 0.16.0:
+	#     unpacked:   "${WORKDIR}/zig-pkg/" (hardcoded)
+	#     compressed: "${ZIG_GLOBAL_CACHE_DIR}/p/"
+	# - Zig <= 0.15:
+	#     unpacked:   "${ZBS_ECLASS_DIR}/p/"
+	#     compressed: none
+	local zig_dep fname
+	if ver_test "${ZIG_SLOT}" -ge "0.16"; then
+		# --save-exact is needed on 0.17+ so "zig fetch" populates the
+		# unpacked folder (https://codeberg.org/ziglang/zig/issues/37053).
+		# Both --save-exact and Zig 0.16.0 require build.zig in "${WORKDIR}".
+		touch build.zig || die
+		for zig_dep in "${@}"; do
+			fname="${zig_dep##*/}"
+			# Hide now-spammy hash from stdout
+			ezig fetch --save-exact="${fname##-*}" "${zig_dep}" > /dev/null
+		done
+	else
+		for zig_dep in "${@}"; do
+			# Hide now-spammy hash from stdout
+			ezig fetch --global-cache-dir "${ZBS_ECLASS_DIR}/" \
+				"${zig_dep}" > /dev/null
+		done
+	fi
+
+	einfo "ZBS: ${#} dependencies unpacked"
+}
+
+# @FUNCTION: _zig_unpack_legacy_deps
+# @INTERNAL
+# @DESCRIPTION:
+# Unpacks non-Zig archives from ${A} and fetches legacy ZBS_DEPENDENCIES.
+_zig_unpack_legacy_deps() {
+	local -a zig_deps=()
+	local dependency dist
+
 	for dependency in "${!ZBS_DEPENDENCIES[@]}"; do
-		zig_deps+=("${dependency}")
+		zig_deps+=( "${dependency}" )
 	done
 
-	# First unpack non-Zig dependencies, so that
-	# tarball with all Git dependencies tarballs is unpacked early.
-	local dist
+	# First unpack non-Zig archives so any bundled dependency archive
+	# is extracted before fetching.
 	for dist in ${A}; do
 		if ! has "${dist}" "${zig_deps[@]}"; then
 			unpack "${dist}"
 		fi
 	done
 
-	# Now unpack all Zig dependencies, including those that are
-	# now unpacked from tarball-tarball.
+	local -a zig_dep_paths=()
+	for dependency in "${zig_deps[@]}"; do
+		if [[ -f "${WORKDIR}/${dependency}" ]]; then
+			zig_dep_paths+=( "${WORKDIR}/${dependency}" )
+		else
+			zig_dep_paths+=( "${DISTDIR}/${dependency}" )
+		fi
+	done
 
-	# Starting from Zig 0.16, packages can now be stored in two forms:
-	# 1. Compressed (used for checks and caches)
-	# 2. Folder (used for compilation and system mode)
-	local zig_dep
-	if ver_test "${ZIG_SLOT}" -ge "0.16"; then
-		# Two version-specific notes for 0.16.0:
-		# 1. Saves to zig-pkg/ local folder (not configurable).
-		# 2. Regression: needs build.zig to operate.
+	_zig_fetch_deps "${zig_dep_paths[@]}"
+}
 
-		# Both of them are fixed for master and 0.17+.
-		# https://codeberg.org/ziglang/zig/pulls/31992
+# @FUNCTION: _zig_unpack_zbs_packages
+# @INTERNAL
+# @DESCRIPTION:
+# Unpacks non-Zig archives from ${A} and fetches active ZBS_PACKAGES and
+# ZBS_BUNDLED_PACKAGES.
+_zig_unpack_zbs_packages() {
+	local -a zig_deps=()
+	local -A zbs_pkg_set=()
+	local entry fname dist bundled
 
-		# `touch` necessary only for 0.16, but it won't hurt for 0.17+.
-		touch build.zig || die
-		for zig_dep in "${zig_deps[@]}"; do
-			# Hide now-spammy hash from stdout
-			if [[ -f "${WORKDIR}/${zig_dep}" ]]; then
-				ezig fetch --save-exact="${zig_dep##-*}" "${WORKDIR}/${zig_dep}" > /dev/null
-			else
-				ezig fetch --save-exact="${zig_dep##-*}" "${DISTDIR}/${zig_dep}" > /dev/null
-			fi
-		done
+	for entry in "${ZBS_PACKAGES[@]}"; do
+		fname="$(_zig_extract_pkg_filename "${entry}")" || die
+		zbs_pkg_set[${fname}]=1
+	done
 
-		# For 0.17 and later:
-		# Folder packages: saved into "${ZIG_LOCAL_PKG_DIR}" (because this env var is supported)
-		# Compacted packages: saved into "${ZIG_GLOBAL_CACHE_DIR}/p/"
+	# First unpack non-Zig archives (project sources, patches, vendor bundles)
+	# and collect only the Zig packages actually selected in ${A}.
+	for dist in ${A}; do
+		if [[ -v zbs_pkg_set[${dist}] ]]; then
+			zig_deps+=( "${DISTDIR}/${dist}" )
+		else
+			unpack "${dist}"
+		fi
+	done
 
-		# For 0.16.0:
-		# Folder packages: saved into "${WORKDIR}/zig-pkg/" (because hardcoded to local zig-pkg)
-		# Compacted packages: saved into "${ZIG_GLOBAL_CACHE_DIR}/p/"
-	else
-		for zig_dep in "${zig_deps[@]}"; do
-			# Hide now-spammy hash from stdout
-			ezig fetch --global-cache-dir "${ZBS_ECLASS_DIR}/" \
-				"${DISTDIR}/${zig_dep}" > /dev/null
-		done
+	for bundled in "${ZBS_BUNDLED_PACKAGES[@]}"; do
+		if [[ -f "${WORKDIR}/${bundled}" ]]; then
+			zig_deps+=( "${WORKDIR}/${bundled}" )
+		fi
+	done
 
-		# For 0.15 and before:
-		# Folder packages: saved into "${ZBS_ECLASS_DIR}/p/" (because passed --global-cache-dir)
-		# Compacted packages: don't exist.
+	_zig_fetch_deps "${zig_deps[@]}"
+}
+
+# @FUNCTION: zig_src_unpack
+# @DESCRIPTION:
+# Unpacks every archive in SRC_URI and Zig Build System dependencies
+# (from ZBS_DEPENDENCIES or ZBS_PACKAGES / ZBS_BUNDLED_PACKAGES),
+# in that order.  Adds build file path to ZBS_ARGS_BASE.
+zig_src_unpack() {
+	# Thanks to Alfred Wingate "parona" for inspiration here:
+	# https://gitlab.com/Parona/parona-overlay/-/blob/874dcfe03116574a33ed51f469cc993e98db1fa2/eclass/zig.eclass
+
+	ZBS_ARGS_BASE+=( --build-file "${S}/build.zig" )
+
+	local has_legacy=0 has_new=0 has_deps=0
+	if declare -p ZBS_DEPENDENCIES &>/dev/null; then
+		has_legacy=1
+		[[ ${#ZBS_DEPENDENCIES[@]} -gt 0 ]] && has_deps=1
+	fi
+	if declare -p ZBS_PACKAGES &>/dev/null; then
+		[[ ${ZBS_PACKAGES@a} == *A* ]] ||
+			die "${ECLASS}: ZBS_PACKAGES must be an associative array"
+		has_new=1
+		[[ ${#ZBS_PACKAGES[@]} -gt 0 ]] && has_deps=1
+	fi
+	if declare -p ZBS_BUNDLED_PACKAGES &>/dev/null; then
+		[[ ${ZBS_BUNDLED_PACKAGES@a} == *a* ]] ||
+			die "${ECLASS}: ZBS_BUNDLED_PACKAGES must be an indexed array"
+		has_new=1
+		[[ ${#ZBS_BUNDLED_PACKAGES[@]} -gt 0 ]] && has_deps=1
 	fi
 
-	einfo "ZBS: ${#zig_deps[@]} dependencies unpacked"
+	if [[ ${has_legacy} -eq 1 && ${has_new} -eq 1 ]]; then
+		die "${ECLASS}: cannot use ZBS_DEPENDENCIES together with ZBS_PACKAGES or ZBS_BUNDLED_PACKAGES"
+	fi
+
+	if [[ ${has_deps} -eq 0 ]]; then
+		default_src_unpack
+	elif [[ ${has_legacy} -eq 1 ]]; then
+		_zig_unpack_legacy_deps
+	else
+		_zig_unpack_zbs_packages
+	fi
 }
 
 # @FUNCTION: zig_live_src_unpack
